@@ -984,7 +984,7 @@ window.openLandChangeWorkspace=function(){originalOpenLandChange();const f=docum
 /* V10.8 – PDF map layout export for the digitizing tools (second workspace only). Additive; no existing function is changed. */
 (function(){
  const PAGE={w:297,h:210};                       // A4 landscape, mm
- const FRAME={x:12,y:27,w:190,h:150};            // map frame, mm
+ const FRAME={x:12,y:27,w:190,h:124};            // map frame, mm
  const PANEL={x:208,y:27,w:77};                  // right-hand information panel
  const COL={added:'#e3bd38',removed:'#dc5963',existing:'#31a875',digit:'#f4c64e',focus:'#fff06a'};
  function hexRgb(h){h=h.replace('#','');return [parseInt(h.slice(0,2),16),parseInt(h.slice(2,4),16),parseInt(h.slice(4,6),16)];}
@@ -1011,6 +1011,35 @@ window.openLandChangeWorkspace=function(){originalOpenLandChange();const f=docum
   if(lcMap&&lcStreet&&lcMap.hasLayer(lcStreet))return {layer:lcStreet,name:'OpenStreetMap (street)'};
   return null;
  }
+ /* Remember the plot last selected from the table/map (wrapper only records the ref; original behaviour unchanged). */
+ let lastFocusRef=null;
+ if(typeof window.focusLandMovement==='function'){
+  const _origFocus=window.focusLandMovement;
+  window.focusLandMovement=function(ref){lastFocusRef=ref;return _origFocus.apply(this,arguments);};
+ }
+ function ringCentroid(geom){
+  const ring=(polysOf(geom)[0]||[])[0]||[];let x=0,y=0,n=Math.max(1,ring.length-1);
+  for(let i=0;i<n;i++){x+=ring[i][0];y+=ring[i][1];}return [x/n,y/n];
+ }
+ function inRing(pt,ring){let c=false;for(let i=0,j=ring.length-1;i<ring.length;j=i++){const a=ring[i],b=ring[j];if(((a[1]>pt[1])!==(b[1]>pt[1]))&&(pt[0]<(b[0]-a[0])*(pt[1]-a[1])/(b[1]-a[1])+a[0]))c=!c;}return c;}
+ function inGeom(pt,geom){return polysOf(geom).some(poly=>poly.length&&inRing(pt,poly[0])&&!poly.slice(1).some(h=>inRing(pt,h)));}
+ /* Fill GND / DSD / Field Officer for a parcel from the GND boundary layer and the nearest existing plot in the source GIS. */
+ function enrich(r){
+  const out=Object.assign({},r),c=ringCentroid(r.geometry);out.cLon=c[0];out.cLat=c[1];
+  let gndF=null;
+  try{if(typeof GND!=='undefined'&&GND&&GND.features)gndF=GND.features.find(f=>inGeom(c,f.geometry));}catch(e){}
+  const mapGnd=gndF?(gndF.properties.GND_Official_Name||gndF.properties.GND_Name):null;
+  out.dsd=r.dsd||(gndF?gndF.properties.DSD_Name:null);
+  let best=null,bd=Infinity;
+  try{(GEO&&GEO.features||[]).forEach(f=>{const p=f.properties||{};if(p.Latitude==null)return;
+   const d=(p.Longitude-c[0])**2+(p.Latitude-c[1])**2;if(d<bd){bd=d;best=p;}});}catch(e){}
+  const blank=v=>!v||v==='-'||v==='Not recorded';
+  if(blank(out.gnd)){out.gnd=mapGnd||(best&&best.Survey_GND)||'Not recorded';out.gndAuto=true;}
+  if(blank(out.officer)){out.officer=(best&&best.FA_Name)||'Not recorded';out.officerAuto=!!(best&&best.FA_Name);}
+  if(blank(out.dsd))out.dsd=(best&&best.DSD)||'-';
+  out.section=(best&&best.FA_Section)||'';
+  return out;
+ }
  /* Digitized polygons: the polygon finished in the form but not yet saved, plus records saved in this session. */
  function digitizedItems(){
   const items=[];
@@ -1021,7 +1050,10 @@ window.openLandChangeWorkspace=function(){originalOpenLandChange();const f=docum
     type:(fd&&fd.get('type'))||'Newly Added',date:(fd&&fd.get('date'))||'-',area:lcAcres(ring.slice(0,-1).map(p=>L.latLng(p[1],p[0]))),geometry:pendingLandGeometry,pending:true});
   }
   landChanges.filter(r=>!r.isBaseSample&&r.geometry).forEach(r=>items.push(Object.assign({},r,{pending:false})));
-  return items;
+  items.forEach((r,i)=>r.mapId='D'+(i+1));
+  const sel=lastFocusRef&&(typeof activeLandFocusLayer!=='undefined')&&activeLandFocusLayer?landChanges.find(x=>String(x.ref)===String(lastFocusRef)&&x.geometry):null;
+  if(sel&&!items.some(x=>x.ref===sel.ref))items.unshift(Object.assign({},sel,{pending:false,selected:true,mapId:'S1'}));
+  return items.map(enrich);
  }
  function niceStep(span,target){
   const raw=span/target,p=Math.pow(10,Math.floor(Math.log10(raw))),n=raw/p;
@@ -1078,7 +1110,7 @@ window.openLandChangeWorkspace=function(){originalOpenLandChange();const f=docum
   });
   // Digitized polygons with area labels
   const items=digitizedItems();
-  items.forEach((r,i)=>{
+  items.filter(r=>!r.selected).forEach((r,i)=>{
    const col=r.pending?COL.digit:(r.type==='Removed'?COL.removed:COL.added);
    drawGeom(r.geometry,'#ffffff',null,0,5.2);
    drawGeom(r.geometry,col,col,.32,3);
@@ -1098,10 +1130,13 @@ window.openLandChangeWorkspace=function(){originalOpenLandChange();const f=docum
    const ring=(polysOf(r.geometry)[0]||[])[0]||[];if(!ring.length)return;
    let sx=0,sy=0,m=Math.max(1,ring.length-1);for(let j=0;j<m;j++){const q=px(ring[j][0],ring[j][1]);sx+=q[0];sy+=q[1];}
    const cx=sx/m,cy=sy/m;if(cx<0||cy<0||cx>W||cy>H)return;
-   const label='D'+(i+1)+' · '+Number(r.area||0).toFixed(2)+' ac';
-   g.font='bold '+Math.round(15*lw)+'px Arial';const tw=g.measureText(label).width;
-   g.fillStyle='rgba(15,30,25,.82)';g.fillRect(cx-tw/2-6*lw,cy-12*lw,tw+12*lw,22*lw);
-   g.fillStyle='#ffffff';g.textAlign='center';g.textBaseline='middle';g.fillText(label,cx,cy);
+   const label=r.mapId+' · '+Number(r.area||0).toFixed(2)+' ac',sub=String(r.farmer||'').slice(0,28);
+   g.font='bold '+Math.round(15*lw)+'px Arial';let tw=g.measureText(label).width;
+   g.font=Math.round(12*lw)+'px Arial';tw=Math.max(tw,g.measureText(sub).width);
+   g.fillStyle='rgba(15,30,25,.84)';g.fillRect(cx-tw/2-6*lw,cy-13*lw,tw+12*lw,(sub?38:22)*lw);
+   g.fillStyle='#ffffff';g.textAlign='center';g.textBaseline='middle';
+   g.font='bold '+Math.round(15*lw)+'px Arial';g.fillText(label,cx,cy-2*lw);
+   if(sub){g.font=Math.round(12*lw)+'px Arial';g.fillStyle='#ffe9a8';g.fillText(sub,cx,cy+14*lw);}
   });
   const nw=lcMap.unproject(L.point(ox,oy),zr),se=lcMap.unproject(L.point(ox+W,oy+H),zr);
   const lat=lcMap.getCenter().lat;
@@ -1180,22 +1215,27 @@ window.openLandChangeWorkspace=function(){originalOpenLandChange();const f=docum
    const leg=[[COL.digit,'Digitized land (pending save)'],[COL.added,'Newly added land'],[COL.removed,'Removed land'],[COL.existing,'Existing sugarcane plot']];
    if(typeof activeLandFocusLayer!=='undefined'&&activeLandFocusLayer)leg.push([COL.focus,'Selected plot (dashed)']);
    leg.forEach(([c,l])=>{const rgb=hexRgb(c);doc.setFillColor(rgb[0],rgb[1],rgb[2]);doc.setDrawColor(rgb[0]*.7,rgb[1]*.7,rgb[2]*.7);doc.setLineWidth(.4);doc.rect(PANEL.x+2,y-2.8,7,3.8,'FD');doc.setFont('helvetica','normal');doc.setFontSize(7);doc.setTextColor(25,25,25);doc.text(l,PANEL.x+12,y);y+=5;});
-   doc.setFontSize(6.2);doc.setTextColor(90,90,90);doc.text('Labels "D1, D2..." mark digitized parcels and their area.',PANEL.x+2,y);y+=5;
-   head('DIGITIZED PARCELS');
+   doc.setFontSize(6.2);doc.setTextColor(90,90,90);doc.text('Labels show parcel ID, area (acres) and farmer.',PANEL.x+2,y);y+=5;
    const items=m.items;
-   if(!items.length){doc.setFont('helvetica','italic');doc.setFontSize(7);doc.setTextColor(110,110,110);doc.text(doc.splitTextToSize('No digitized polygon in this session yet. Use "Digitize new land", finish the polygon, then export again.',PANEL.w-4),PANEL.x+2,y);y+=11;}
-   else{
-    const maxShow=Math.min(items.length,4);
-    for(let i=0;i<maxShow;i++){const r=items[i];
-     doc.setFont('helvetica','bold');doc.setFontSize(7.2);doc.setTextColor(18,74,52);doc.text('D'+(i+1)+'  '+txt(r.plot)+(r.pending?'  (pending)':''),PANEL.x+2,y);y+=3.6;
-     doc.setFont('helvetica','normal');doc.setFontSize(6.5);doc.setTextColor(40,40,40);
-     const ring=(polysOf(r.geometry)[0]||[])[0]||[];
-     doc.text(doc.splitTextToSize(txt(r.farmer)+'  |  '+txt(r.gnd)+'  |  '+txt(r.type),PANEL.w-4),PANEL.x+2,y);y+=3.3;
-     doc.text(Number(r.area||0).toFixed(3)+' acres  ('+(Number(r.area||0)*0.404686).toFixed(3)+' ha)  |  '+Math.max(0,ring.length-1)+' vertices',PANEL.x+2,y);y+=4.6;
+   // Land details table under the map (farmer, field officer, extent, GND)
+   {
+    const ty=FRAME.y+FRAME.h+8.5;
+    doc.setFont('helvetica','bold');doc.setFontSize(8.5);doc.setTextColor(18,74,52);doc.text('LAND DETAILS',FRAME.x,ty);
+    const maxRows=4,shown=items.slice(0,maxRows);
+    const body=shown.map(r=>[r.mapId,txt(r.plot),txt(r.farmer),txt(r.officer)+(r.officerAuto?' *':''),txt(r.gnd)+(r.gndAuto?' *':''),txt(r.dsd),Number(r.area||0).toFixed(3),(Number(r.area||0)*0.404686).toFixed(3),txt(r.selected?(r.status||r.type)+' (selected)':r.pending?r.type+' (pending)':r.type),r.cLat.toFixed(5)+', '+r.cLon.toFixed(5)]);
+    if(!body.length)body.push(['-','No digitized or selected parcel. Digitize a land (or click a plot) and export again.','','','','','','','','']);
+    const headRow=['ID','Plot ID','Farmer name','Field officer','GND','DSD','Acres','Hectares','Status','Centre (lat, lon)'];
+    if(typeof doc.autoTable==='function'){
+     doc.autoTable({startY:ty+1.8,head:[headRow],body,theme:'grid',styles:{fontSize:6.9,cellPadding:1.1,overflow:'ellipsize'},headStyles:{fillColor:[18,74,52],fontSize:6.9},
+      columnStyles:{0:{cellWidth:9,fontStyle:'bold'},1:{cellWidth:33},2:{cellWidth:42},3:{cellWidth:38},4:{cellWidth:28},5:{cellWidth:26},6:{cellWidth:14,halign:'right'},7:{cellWidth:15,halign:'right'},8:{cellWidth:32},9:{cellWidth:36}},
+      margin:{left:FRAME.x,right:12},tableWidth:PAGE.w-FRAME.x-12});
+    }else{
+     doc.setFont('helvetica','normal');doc.setFontSize(6.8);doc.setTextColor(25,25,25);let yy=ty+5;
+     [headRow].concat(body).forEach(rw=>{doc.text(rw.join('  |  ').slice(0,230),FRAME.x,yy);yy+=4.2;});
     }
-    if(items.length>maxShow){doc.setFontSize(6.3);doc.setTextColor(110,110,110);doc.text('+ '+(items.length-maxShow)+' more - see page 2.',PANEL.x+2,y);y+=4.5;}
+    doc.setFont('helvetica','normal');doc.setFontSize(5.8);doc.setTextColor(110,110,110);
     const tot=items.reduce((a,r)=>a+Number(r.area||0),0);
-    doc.setFont('helvetica','bold');doc.setFontSize(7);doc.setTextColor(25,25,25);doc.text('Total digitized: '+items.length+' parcel(s), '+tot.toFixed(3)+' acres',PANEL.x+2,y);y+=6;
+    doc.text((items.length?items.length+' parcel(s), total '+tot.toFixed(3)+' acres. ':'')+(items.length>maxRows?'+'+(items.length-maxRows)+' more on page 2. ':'')+'* auto-filled from GND boundary layer / nearest existing GIS plot - verify in field.',FRAME.x,PAGE.h-14.5);
    }
    head('MAP INFORMATION');
    row('Basemap',m.base?m.base.name:'None (vector only)');
@@ -1213,7 +1253,7 @@ window.openLandChangeWorkspace=function(){originalOpenLandChange();const f=docum
    doc.text('Date: ........................   Signature: ......................',PANEL.x+2,sy+17.5);
    // Footer note
    doc.setFontSize(5.9);doc.setTextColor(110,110,110);
-   doc.text(doc.splitTextToSize('Demonstration output. Farmer and operational attributes may be synthetic. Digitized boundaries are browser-session sketches, not surveyed parcels; for legal or survey-grade area use a projected CRS and verified survey coordinates. Basemap: '+(m.base?m.base.name:'none')+'.',PAGE.w-24),12,PAGE.h-12);
+   doc.text(doc.splitTextToSize('Demonstration output. Farmer and operational attributes may be synthetic. Digitized boundaries are browser-session sketches, not surveyed parcels; for legal or survey-grade area use a projected CRS and verified survey coordinates. Basemap: '+(m.base?m.base.name:'none')+'.',PAGE.w-24),12,PAGE.h-10);
    doc.text('Sugarcane IQ - Page 1',PAGE.w-12,PAGE.h-5,{align:'right'});
    // Page 2: parcel attributes and vertex coordinates
    if(items.length){
@@ -1221,16 +1261,16 @@ window.openLandChangeWorkspace=function(){originalOpenLandChange();const f=docum
     doc.setFillColor(18,74,52);doc.rect(0,0,PAGE.w,14,'F');doc.setTextColor(255,255,255);doc.setFont('helvetica','bold');doc.setFontSize(12);
     doc.text('Digitized Parcel Schedule & Boundary Coordinates',12,9);doc.setFont('helvetica','normal');doc.setFontSize(8);doc.text('Printed: '+txt(stamp),PAGE.w-12,9,{align:'right'});
     const hasAT=typeof doc.autoTable==='function';
-    const summary=items.map((r,i)=>['D'+(i+1),txt(r.ref),txt(r.plot),txt(r.farmer),txt(r.gnd),txt(r.type),txt(r.date||'-'),Number(r.area||0).toFixed(3),(Number(r.area||0)*0.404686).toFixed(3)]);
+    const summary=items.map(r=>[r.mapId,txt(r.ref),txt(r.plot),txt(r.farmer),txt(r.officer)+(r.officerAuto?' *':''),txt(r.gnd)+(r.gndAuto?' *':''),txt(r.dsd),txt(r.type),txt(r.date||'-'),Number(r.area||0).toFixed(3),(Number(r.area||0)*0.404686).toFixed(3)]);
     let yy=20;
     if(hasAT){
-     doc.autoTable({startY:yy,head:[['Map ID','Reference','Plot ID','Farmer','GND','Movement','Date','Acres','Hectares']],body:summary,theme:'grid',styles:{fontSize:7,cellPadding:1.4},headStyles:{fillColor:[18,74,52]},margin:{left:12,right:12}});
+     doc.autoTable({startY:yy,head:[['Map ID','Reference','Plot ID','Farmer name','Field officer','GND','DSD','Movement','Date','Acres','Hectares']],body:summary,theme:'grid',styles:{fontSize:7,cellPadding:1.4},headStyles:{fillColor:[18,74,52]},margin:{left:12,right:12}});
      yy=doc.lastAutoTable.finalY+7;
      items.forEach((r,i)=>{
       const ring=(polysOf(r.geometry)[0]||[])[0]||[];
       const body=ring.slice(0,Math.max(0,ring.length-1)).map((p,j)=>[String(j+1),p[1].toFixed(7),p[0].toFixed(7),dms(p[1],true),dms(p[0],false)]);
       if(yy>PAGE.h-30){doc.addPage();yy=16;}
-      doc.setFont('helvetica','bold');doc.setFontSize(8.5);doc.setTextColor(18,74,52);doc.text('D'+(i+1)+' - '+txt(r.plot)+' boundary vertices (WGS 84)',12,yy);
+      doc.setFont('helvetica','bold');doc.setFontSize(8.5);doc.setTextColor(18,74,52);doc.text(r.mapId+' - '+txt(r.plot)+'  |  '+txt(r.farmer)+'  |  '+txt(r.gnd)+'  |  '+Number(r.area||0).toFixed(3)+' ac  -  boundary vertices (WGS 84)',12,yy);
       doc.autoTable({startY:yy+2,head:[['Vertex','Latitude','Longitude','Lat (DMS)','Lon (DMS)']],body,theme:'striped',styles:{fontSize:6.8,cellPadding:1.1},headStyles:{fillColor:[47,125,90]},margin:{left:12,right:12},tableWidth:150});
       yy=doc.lastAutoTable.finalY+7;
      });
@@ -1242,7 +1282,7 @@ window.openLandChangeWorkspace=function(){originalOpenLandChange();const f=docum
     for(let p=2;p<=n;p++){doc.setPage(p);doc.setFontSize(6);doc.setTextColor(110,110,110);doc.text('Sugarcane IQ - Page '+p,PAGE.w-12,PAGE.h-5,{align:'right'});}
    }
    doc.save('Sugarcane_IQ_Digitized_Land_Map_Layout.pdf');
-   status('PDF map layout exported ('+items.length+' digitized parcel(s)). Tip: pan/zoom the map first - the layout uses the current map view.');
+   status('PDF map layout exported ('+items.length+' parcel(s)). Tip: pan/zoom the map first - the layout uses the current map view.');
   }catch(err){
    console.error(err);status(prevStatus||'');alert('PDF map layout export failed: '+(err&&err.message?err.message:err));
   }
